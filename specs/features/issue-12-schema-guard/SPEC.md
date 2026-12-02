@@ -1,7 +1,7 @@
 # Feature: Schema Guard – Validate Records against `mapping_target_field` before Upload (Issue #12)
 
 **Source:** [Zheng-Bote/mitm__delivery_cority#12](https://github.com/Zheng-Bote/mitm__delivery_cority/issues/12)
-**Status:** Draft (spec review)
+**Status:** Done (pending review)
 **Base:** v0.23.0 → **Target Version:** v0.24.0
 
 ## 1. Feature Intent
@@ -34,15 +34,15 @@ Before a package is uploaded to Cority, every record is checked against the targ
 
 ## 4. Acceptance Criteria
 
-- [ ] AC1 (R1, R2): `json_guard` parsing: missing/empty → `off`; `off`/`warn`/`enforce` accepted; any other value fails the job at start (unit test). `off` performs no field query and produces the same payload as v0.23.0 (unit test).
-- [ ] AC2 (R3): With rows `(A, v1, required)` and `(A, v3, not required)` the effective definition of `A` is v3, not required; fields that exist only in a lower version are kept (unit test of the field resolution / SQL).
-- [ ] AC3 (R4): `warn`/`enforce` with no field rows for the topic fails the job at start, nothing is sent (unit test).
-- [ ] AC4 (R5, R6): `schemaguard` reports `not_object`, `missing`, `empty`, `unknown_field`; `department.code` against field `Department.Code` yields `unknown_field` + `missing` (if required) (unit tests).
-- [ ] AC5 (R7, R8): `warn` uploads all records and logs violations; `enforce` withholds invalid records as `SCHEMA_INVALID` with the original payload and uploads the rest; a package with only invalid records uploads nothing (adapter tests with an `httptest` server).
-- [ ] AC6 (R9): Tests assert that audit lines and `RejectedRecord.ErrorMessage` contain no field value.
-- [ ] AC7 (R10): Byte-for-byte comparison of the uploaded body for valid records in `off`, `warn` and `enforce`, including an integer > 2^53 and a decimal string (adapter test).
-- [ ] AC8 (R11, R12): Marshal failure and invalid body return `INVALID_PAYLOAD` (non-transient) and no HTTP request is made (unit tests).
-- [ ] AC9 (R13): Start and per-package summary audit lines are written (unit test).
+- [x] AC1 (R1, R2): `json_guard` parsing: missing/empty → `off`; `off`/`warn`/`enforce` accepted; any other value fails the job at start (unit test). `off` performs no field query and produces the same payload as v0.23.0 (unit test).
+- [x] AC2 (R3): With rows `(A, v1, required)` and `(A, v3, not required)` the effective definition of `A` is v3, not required; fields that exist only in a lower version are kept (unit test of the field resolution / SQL).
+- [x] AC3 (R4): `warn`/`enforce` with no field rows for the topic fails the job at start, nothing is sent (unit test).
+- [x] AC4 (R5, R6): `schemaguard` reports `not_object`, `missing`, `empty`, `unknown_field`; `department.code` against field `Department.Code` yields `unknown_field` + `missing` (if required) (unit tests).
+- [x] AC5 (R7, R8): `warn` uploads all records and logs violations; `enforce` withholds invalid records as `SCHEMA_INVALID` with the original payload and uploads the rest; a package with only invalid records uploads nothing (adapter tests with an `httptest` server).
+- [x] AC6 (R9): Tests assert that audit lines and `RejectedRecord.ErrorMessage` contain no field value.
+- [x] AC7 (R10): Byte-for-byte comparison of the uploaded body for valid records in `off`, `warn` and `enforce`, including an integer > 2^53 and a decimal string (adapter test).
+- [x] AC8 (R11, R12): Marshal failure and invalid body return `INVALID_PAYLOAD` (non-transient) and no HTTP request is made (unit tests).
+- [x] AC9 (R13): Start and per-package summary audit lines are written (unit test).
 - [ ] AC10: Version `0.24.0` in `main.go`, `cority_adapter.go`, `Cargo.toml`, `CHANGELOG.md`; `README.md` documents `json_guard`.
 
 ## 5. SpecDD Architecture Alignment

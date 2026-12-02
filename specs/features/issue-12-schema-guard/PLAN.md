@@ -20,18 +20,18 @@ No `.sdd` or database schema changes (decided: no new `Must` rule).
 ### A. `internal/schemaguard` (new, self-contained)
 - `type Field struct { Name string; Required bool; Version int }`
 - `type Mode string` with `Off`, `Warn`, `Enforce`; `ParseMode(s string) (Mode, error)` (`""` → `Off`).
-- `type Schema struct` built by `New(fields []Field) (*Schema, error)` (error on empty list).
+- `type Schema struct` built by `New(fields []Field) (*Schema, error)`: error on empty list; for each `field_name` only the row with the highest `version` applies (resolved here, not in SQL, so it is unit-testable).
 - `type Violation struct { Field, Rule string }`; rules `not_object`, `missing`, `empty`, `unknown_field`.
 - `(*Schema).Validate(record any) []Violation`: read-only checks on the decoded record (`map[string]any`); deterministic order (sorted by field name) for stable logs/tests. Never reads values beyond the `""` check, never includes them in a `Violation`.
 - `(*Schema).Summary() string`: e.g. `21 fields (versions: 1, 3)` for the start audit line.
 
 ### B. `internal/db/target_repo.go`
-- `GetTargetFields(ctx, topic) ([]schemaguard.Field, error)`:
+- `GetTargetFields(ctx, topic) ([]schemaguard.Field, error)` returns all rows; `schemaguard.New` resolves the highest version:
   ```sql
-  SELECT DISTINCT ON (field_name) field_name, is_required, version
+  SELECT field_name, is_required, version
   FROM mapping_target_field
   WHERE LOWER(topic) = LOWER($1)
-  ORDER BY field_name, version DESC
+  ORDER BY field_name, version
   ```
   (topic matched case-insensitively like the existing encrypted-fields query; `field_name` is taken verbatim.)
 

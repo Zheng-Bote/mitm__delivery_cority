@@ -7,8 +7,8 @@
  *
  * @file cority_adapter_test.go
  * @brief Unit tests for the Cority adapter using an httptest server and an in-memory token store
- * @version 0.22.0
- * @date 2026-10-17
+ * @version 0.24.0
+ * @date 2026-12-02
  *
  * @author ZHENG Robert (robert@hase-zheng.net)
  * @copyright Copyright (c) 2026 ZHENG Robert
@@ -22,6 +22,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,6 +32,7 @@ import (
 	"time"
 
 	"mitm_cority/internal/crypto"
+	"mitm_cority/internal/schemaguard"
 )
 
 // memTokenStore is an in-memory TokenStore for tests.
@@ -544,7 +547,7 @@ func (f *failingTransport) CloseIdleConnections() { f.closes++ }
 func TestNetworkErrorClosesIdleConnections(t *testing.T) {
 	tr := &failingTransport{}
 	adapter := NewCorityAdapter(&http.Client{Transport: tr, Timeout: time.Minute}, nil, newMemTokenStore())
-	_, _, _, err := adapter.upload(context.Background(), adapter.client, CorityAuthConfig{}, "http://cority", "token", "key", nil, 300)
+	_, _, _, err := adapter.upload(context.Background(), adapter.client, CorityAuthConfig{}, "http://cority", "token", "key", nil, 300, false)
 
 	var delErr *DeliveryError
 	if !errors.As(err, &delErr) || delErr.ErrorCode != "NETWORK_ERROR" {
@@ -647,4 +650,208 @@ func TestCancelledUploadDoesNotAuditNetworkError(t *testing.T) {
 			t.Errorf("unexpected Upload Error audit on context deadline: %s", msg)
 		}
 	}
+}
+
+// rawImportBodies records the raw import request bodies (for byte-level comparisons).
+func rawImportServer(t *testing.T) (*httptest.Server, *[][]byte) {
+	t.Helper()
+	fake := &fakeCority{}
+	var mu sync.Mutex
+	var bodies [][]byte
+	mux := http.NewServeMux()
+	mux.Handle("/api/refreshtoken", fake.handler())
+	mux.Handle("/api/token/", fake.handler())
+	mux.HandleFunc("/api/employeeimport", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, b)
+		mu.Unlock()
+		w.Write([]byte(`{"recordsTotal": 1}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv, &bodies
+}
+
+func guardSchema(t *testing.T) *schemaguard.Schema {
+	t.Helper()
+	s, err := schemaguard.New([]schemaguard.Field{
+		{Name: "Department.Code", Required: true, Version: 1},
+		{Name: "EmployeeNumber", Required: true, Version: 1},
+		{Name: "Amount", Required: false, Version: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// guardPayload: #0 valid, #1 misspelled key, #2 empty required field, #3 not an object.
+const guardPayload = `[` +
+	`{"Department.Code":"AB-C-345","EmployeeNumber":"secret-1","Amount":12.50},` +
+	`{"deprtment.code":"AB-C-345","EmployeeNumber":"secret-2"},` +
+	`{"Department.Code":"","EmployeeNumber":"secret-3"},` +
+	`"secret-4"]`
+
+func TestJSONGuardEnforceWithholdsInvalidRecords(t *testing.T) {
+	srv, bodies := rawImportServer(t)
+	var audits []string
+	adapter := NewCorityAdapter(nil, func(m string) { audits = append(audits, m) }, newMemTokenStore())
+	target := corityTarget(t, srv.URL, nil)
+	target.GuardMode, target.Schema = schemaguard.Enforce, guardSchema(t)
+
+	res, err := adapter.Send(context.Background(), target, "11111111-1111-1111-1111-111111111111", []byte(guardPayload))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(res.Rejected) != 3 {
+		t.Fatalf("expected 3 rejected records, got %+v", res.Rejected)
+	}
+	wantMsg := map[int]string{
+		1: `schema violation: missing "Department.Code"; unknown_field "deprtment.code"`,
+		2: `schema violation: empty "Department.Code"`,
+		3: `schema violation: not_object`,
+	}
+	var orig []json.RawMessage
+	json.Unmarshal([]byte(guardPayload), &orig)
+	for _, r := range res.Rejected {
+		if r.ErrorCode != "SCHEMA_INVALID" || r.ErrorMessage != wantMsg[r.Index] {
+			t.Errorf("record #%d: got %s / %q", r.Index, r.ErrorCode, r.ErrorMessage)
+		}
+		if string(r.Payload) != string(orig[r.Index]) {
+			t.Errorf("record #%d: DLQ payload must be the original record", r.Index)
+		}
+	}
+	if len(*bodies) != 1 {
+		t.Fatalf("expected 1 upload, got %d", len(*bodies))
+	}
+	var sent struct{ Records []map[string]any }
+	json.Unmarshal((*bodies)[0], &sent)
+	if len(sent.Records) != 1 || sent.Records[0]["EmployeeNumber"] != "secret-1" {
+		t.Errorf("expected only the valid record to be sent, got %v", sent.Records)
+	}
+	assertNoValues(t, audits)
+	assertContains(t, audits, "JSON Guard (enforce): package 11111111-1111-1111-1111-111111111111, 4 records checked, 3 invalid")
+}
+
+func TestJSONGuardWarnSendsAllRecords(t *testing.T) {
+	srv, bodies := rawImportServer(t)
+	var audits []string
+	adapter := NewCorityAdapter(nil, func(m string) { audits = append(audits, m) }, newMemTokenStore())
+	target := corityTarget(t, srv.URL, nil)
+	target.GuardMode, target.Schema = schemaguard.Warn, guardSchema(t)
+
+	res, err := adapter.Send(context.Background(), target, "11111111-1111-1111-1111-111111111111", []byte(guardPayload))
+	if err != nil || len(res.Rejected) != 0 {
+		t.Fatalf("warn must not reject: %+v / %v", res, err)
+	}
+	var sent struct{ Records []any }
+	json.Unmarshal((*bodies)[0], &sent)
+	if len(sent.Records) != 4 {
+		t.Errorf("expected all 4 records to be sent, got %d", len(sent.Records))
+	}
+	assertNoValues(t, audits)
+	assertContains(t, audits, `Record #1 of package 11111111-1111-1111-1111-111111111111: schema violation: missing "Department.Code"; unknown_field "deprtment.code"`)
+	assertContains(t, audits, "JSON Guard (warn): package 11111111-1111-1111-1111-111111111111, 4 records checked, 3 invalid")
+}
+
+func TestJSONGuardEnforceAllInvalidSendsNothing(t *testing.T) {
+	srv, bodies := rawImportServer(t)
+	adapter := NewCorityAdapter(nil, nil, newMemTokenStore())
+	target := corityTarget(t, srv.URL, nil)
+	target.GuardMode, target.Schema = schemaguard.Enforce, guardSchema(t)
+
+	res, err := adapter.Send(context.Background(), target, "11111111-1111-1111-1111-111111111111", []byte(`[{"x":"1"},{"y":"2"}]`))
+	if err != nil || len(res.Rejected) != 2 {
+		t.Fatalf("expected 2 rejected records without error, got %+v / %v", res, err)
+	}
+	if len(*bodies) != 0 {
+		t.Errorf("no import request expected when all records are invalid")
+	}
+}
+
+func TestJSONGuardBodyIsByteIdenticalInAllModes(t *testing.T) {
+	// Large integer (> 2^53), decimal, decimal string and exponent must pass through unchanged.
+	payload := []byte(`[{"Department.Code":"AB-C-345","EmployeeNumber":9007199254740993,"Amount":12.50},` +
+		`{"Department.Code":"X","EmployeeNumber":"0012345678901234567890","Amount":1e21}]`)
+	var got []string
+	for _, mode := range []schemaguard.Mode{schemaguard.Off, schemaguard.Warn, schemaguard.Enforce} {
+		srv, bodies := rawImportServer(t)
+		adapter := NewCorityAdapter(nil, nil, newMemTokenStore())
+		target := corityTarget(t, srv.URL, nil)
+		target.GuardMode = mode
+		if mode != schemaguard.Off {
+			target.Schema = guardSchema(t)
+		}
+		res, err := adapter.Send(context.Background(), target, "11111111-1111-1111-1111-111111111111", payload)
+		if err != nil || len(res.Rejected) != 0 || len(*bodies) != 1 {
+			t.Fatalf("%s: unexpected result %+v / %v / %d uploads", mode, res, err, len(*bodies))
+		}
+		got = append(got, string((*bodies)[0]))
+	}
+	if got[0] != got[1] || got[0] != got[2] {
+		t.Errorf("bodies differ between modes:\noff:     %s\nwarn:    %s\nenforce: %s", got[0], got[1], got[2])
+	}
+	for _, want := range []string{`"9007199254740993"`, `"12.50"`, `"0012345678901234567890"`, `"1e21"`} {
+		if !strings.Contains(got[0], want) {
+			t.Errorf("value %s changed in body %s", want, got[0])
+		}
+	}
+}
+
+func TestJSONGuardWithoutSchemaFails(t *testing.T) {
+	adapter := NewCorityAdapter(nil, nil, newMemTokenStore())
+	target := corityTarget(t, "http://cority", nil)
+	target.GuardMode = schemaguard.Enforce
+	_, err := adapter.Send(context.Background(), target, "k", []byte(`[{}]`))
+	var delErr *DeliveryError
+	if !errors.As(err, &delErr) || delErr.ErrorCode != "INVALID_CONFIG" || delErr.IsTransient {
+		t.Fatalf("expected non-transient INVALID_CONFIG, got %v", err)
+	}
+}
+
+// countingTransport counts requests and fails each of them.
+type countingTransport struct{ calls int }
+
+func (c *countingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	c.calls++
+	return nil, errors.New("unexpected request")
+}
+
+func TestUploadEncodeErrorSendsNothing(t *testing.T) {
+	tr := &countingTransport{}
+	adapter := NewCorityAdapter(&http.Client{Transport: tr}, nil, newMemTokenStore())
+	for _, check := range []bool{false, true} {
+		_, _, _, err := adapter.upload(context.Background(), adapter.client, CorityAuthConfig{}, "http://cority", "token", "key",
+			[]interface{}{map[string]interface{}{"n": math.NaN()}}, 300, check)
+		var delErr *DeliveryError
+		if !errors.As(err, &delErr) || delErr.ErrorCode != "INVALID_PAYLOAD" || delErr.IsTransient {
+			t.Fatalf("checkJSON=%v: expected non-transient INVALID_PAYLOAD, got %v", check, err)
+		}
+		if strings.Contains(delErr.ErrorMessage, "NaN") {
+			t.Errorf("error message must not quote the value: %q", delErr.ErrorMessage)
+		}
+	}
+	if tr.calls != 0 {
+		t.Errorf("no request may be sent when encoding fails, got %d", tr.calls)
+	}
+}
+
+func assertNoValues(t *testing.T, audits []string) {
+	t.Helper()
+	for _, a := range audits {
+		if strings.Contains(a, "secret-") || strings.Contains(a, "AB-C-345") {
+			t.Errorf("audit line contains a field value: %q", a)
+		}
+	}
+}
+
+func assertContains(t *testing.T, audits []string, want string) {
+	t.Helper()
+	for _, a := range audits {
+		if a == want {
+			return
+		}
+	}
+	t.Errorf("missing audit line %q in %v", want, audits)
 }

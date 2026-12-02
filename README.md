@@ -53,7 +53,8 @@ ARGS_JSON='{
   "max_consecutive_errors": 5,
   "max_runtime_minutes": 120,
   "max_retry_wait_seconds": 300,
-  "max_consecutive_delivery_failures": 3
+  "max_consecutive_delivery_failures": 3,
+  "json_guard": "enforce"
 }'
 
 ./bin/mitm-cority "$ARGS_JSON"
@@ -76,6 +77,7 @@ ARGS_JSON='{
 | `max_runtime_minutes` | `0` | Stops the job gracefully after this time (status `timeout`, exit code `0`); remaining packages are left for the next run. Also read from `config_payload` (`max_runtime_minutes` or `upload_options.max_runtime_minutes`) when `0` in job args. `0` = no limit. **Hard limit:** if the graceful shutdown has not finished 60 s after this time, a watchdog resets the topic's `sending` packages to `pending`, sends the `timeout` events and terminates the process (exit code `0`). |
 | `max_retry_wait_seconds` | `300` | If only retries are left and the next one is due within this time, the job waits and delivers it in the same run. Negative = off. |
 | `max_consecutive_delivery_failures` | `3` | Circuit breaker: after this many packages in a row failed transiently (network error, timeout, HTTP 429/5xx), the run stops (status `degraded`, exit code `0`, `ERROR` in `system_logs`); the remaining claimed packages return to `pending` without consuming a retry. A delivered package or a non-transient failure resets the count. Negative = off. |
+| `json_guard` | `off` | Validates every record against the topic's target fields in `mapping_target_field` (highest `version` per `field_name`) right before upload: the record must be a JSON object, required fields (`is_required`) must be present and non-empty, and every key must match a `field_name` 1:1 (case-sensitive). `warn`: violations are audit-logged, all records are sent. `enforce`: invalid records are withheld (`SCHEMA_INVALID`, DLQ with the original encrypted record), the valid ones are sent. Audit lines name field and rule only, never values; values are never converted. With `warn`/`enforce` the job fails at start if the topic has no `mapping_target_field` rows; any other value fails the job at start. |
 
 #### Exit Codes & Recovery
 

@@ -7,8 +7,8 @@
  *
  * @file main.go
  * @brief Entry point: packages target fragments and delivers them to Cority SaaS
- * @version 0.23.0
- * @date 2026-11-18
+ * @version 0.24.0
+ * @date 2026-12-02
  *
  * @author ZHENG Robert (robert@hase-zheng.net)
  * @copyright Copyright (c) 2026 ZHENG Robert
@@ -42,12 +42,13 @@ import (
 	"mitm_cority/internal/delivery"
 	"mitm_cority/internal/engine"
 	"mitm_cority/internal/ipc"
+	"mitm_cority/internal/schemaguard"
 )
 
 var (
 	appName        = "Delivery Engine"
 	appDescription = "Delivers packaged data to target systems"
-	version        = "0.23.0"
+	version        = "0.24.0"
 )
 
 // flexInt accepts a JSON number or a numeric JSON string ("" and null count as 0).
@@ -84,6 +85,8 @@ type JobArgs struct {
 	MaxRetryWaitSeconds flexInt `json:"max_retry_wait_seconds"`
 	// MaxConsecutiveDeliveryFailures stops the run after this many transient package failures in a row (0 = default 3, negative = off).
 	MaxConsecutiveDeliveryFailures flexInt `json:"max_consecutive_delivery_failures"`
+	// JSONGuard validates records against mapping_target_field before upload: off (default), warn, enforce.
+	JSONGuard string `json:"json_guard"`
 }
 
 // hardStopGrace is how long a run may take to shut down gracefully after max_runtime_minutes.
@@ -368,6 +371,10 @@ func run() int {
 	if jobArgs.Topic != "" {
 		jobName = "Delivery " + jobArgs.Topic
 	}
+	guardMode, err := schemaguard.ParseMode(jobArgs.JSONGuard)
+	if err != nil {
+		return failf(ipcClient, nil, jobName, "Invalid job argument: %v", err)
+	}
 
 	if ipcClient != nil {
 		ipcClient.Topic = jobArgs.Topic
@@ -510,6 +517,21 @@ func run() int {
 	targetConfig, err := targetRepo.GetDeliveryTarget(context.Background(), jobArgs.Topic, masterKey)
 	if err != nil {
 		return failf(ipcClient, pool, jobName, "Failed to fetch delivery target config for topic '%s': %v", jobArgs.Topic, err)
+	}
+
+	if guardMode == schemaguard.Off {
+		logAudit(ipcClient, "JSON Guard: off")
+	} else {
+		fields, err := targetRepo.GetTargetFields(context.Background(), jobArgs.Topic)
+		if err != nil {
+			return failf(ipcClient, pool, jobName, "JSON Guard: %v", err)
+		}
+		schema, err := schemaguard.New(fields)
+		if err != nil {
+			return failf(ipcClient, pool, jobName, "JSON Guard: no target fields defined in mapping_target_field for topic '%s'", jobArgs.Topic)
+		}
+		targetConfig.GuardMode, targetConfig.Schema = guardMode, schema
+		logAudit(ipcClient, fmt.Sprintf("JSON Guard: %s, %s", guardMode, schema.Summary()))
 	}
 
 	// 4. Instantiate Delivery Sender

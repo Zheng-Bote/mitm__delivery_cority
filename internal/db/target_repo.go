@@ -24,6 +24,7 @@ import (
 
 	"mitm_cority/internal/crypto"
 	"mitm_cority/internal/delivery"
+	"mitm_cority/internal/schemaguard"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -107,4 +108,32 @@ func (r *TargetRepo) GetDeliveryTarget(ctx context.Context, topic string, master
 	}
 
 	return cfg, nil
+}
+
+// GetTargetFields loads all target field rows of a topic from mapping_target_field.
+// schemaguard.New resolves the highest version per field name.
+func (r *TargetRepo) GetTargetFields(ctx context.Context, topic string) ([]schemaguard.Field, error) {
+	query := `
+		SELECT field_name, is_required, version
+		FROM mapping_target_field
+		WHERE LOWER(topic) = LOWER($1)
+		ORDER BY field_name, version
+	`
+	rows, err := r.Pool.Query(ctx, query, topic)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load target fields for topic %s: %w", topic, err)
+	}
+	defer rows.Close()
+	var fields []schemaguard.Field
+	for rows.Next() {
+		var f schemaguard.Field
+		if err := rows.Scan(&f.Name, &f.Required, &f.Version); err != nil {
+			return nil, fmt.Errorf("failed to scan target field for topic %s: %w", topic, err)
+		}
+		fields = append(fields, f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to load target fields for topic %s: %w", topic, err)
+	}
+	return fields, nil
 }
