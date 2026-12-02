@@ -728,6 +728,18 @@ func worker(ctx context.Context, wg *sync.WaitGroup, batch *sync.WaitGroup, jobs
 	}
 }
 
+// packageDeliveredMessage reports a processed package; it never claims a delivery when all records were withheld.
+func packageDeliveredMessage(id string, res engine.Result) string {
+	switch {
+	case res.RejectedRecords == 0:
+		return fmt.Sprintf("Package %s delivered successfully", id)
+	case res.SentRecords == 0:
+		return fmt.Sprintf("Package %s: nothing sent, all %d records withheld (DLQ)", id, res.RejectedRecords)
+	default:
+		return fmt.Sprintf("Package %s delivered successfully: %d records sent, %d records withheld (DLQ)", id, res.SentRecords, res.RejectedRecords)
+	}
+}
+
 func processPackage(ctx context.Context, pkg db.Package, retryEngine *engine.RetryEngine, sender delivery.DeliverySender, config delivery.TargetConfig, logAudit func(string), stats *deliveryStats, rc *runControl) {
 	if ctx.Err() != nil {
 		// Shutdown: leave the package in 'sending'; it is reset to 'pending' after all workers stopped.
@@ -762,7 +774,7 @@ func processPackage(ctx context.Context, pkg db.Package, retryEngine *engine.Ret
 		log.Printf("Failed to process package %s: %v", pkg.ID, err)
 		logAudit(fmt.Sprintf("Package %s failed: %v", pkg.ID, err))
 	} else {
-		logAudit(fmt.Sprintf("Package %s delivered successfully", pkg.ID))
+		logAudit(packageDeliveredMessage(pkg.ID, res))
 	}
 	if rc.recordResult(res.Outcome, err) {
 		logAudit(fmt.Sprintf("ERROR: Target seems degraded: %d packages in a row failed transiently; stopping the run, remaining packages are left for the next run", rc.maxFailures))

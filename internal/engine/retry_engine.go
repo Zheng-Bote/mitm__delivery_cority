@@ -78,6 +78,8 @@ type Result struct {
 	Outcome Outcome
 	// RejectedRecords is the number of records withheld from the target and stored in the DLQ.
 	RejectedRecords int
+	// SentRecords is the number of records uploaded to the target.
+	SentRecords int
 }
 
 // ProcessPackage attempts to send a package and updates its state in the database.
@@ -97,7 +99,7 @@ func (e *RetryEngine) ProcessPackage(ctx context.Context, pkg db.Package, sender
 		if dbErr := e.pkgRepo.UpdateStatusDelivered(dbCtx, pkg.ID); dbErr != nil {
 			return Result{Outcome: OutcomeError}, fmt.Errorf("failed to mark package as delivered: %w", dbErr)
 		}
-		return Result{Outcome: OutcomeDelivered, RejectedRecords: len(sendResult.Rejected)}, nil
+		return Result{Outcome: OutcomeDelivered, RejectedRecords: len(sendResult.Rejected), SentRecords: sendResult.Sent}, nil
 	}
 
 	if ctx.Err() != nil {

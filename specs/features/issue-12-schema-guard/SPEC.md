@@ -31,6 +31,8 @@ Before a package is uploaded to Cority, every record is checked against the targ
 | R11 | **Where** `json_guard` is not `off`, the system **shall** verify the upload body with `json.Valid` before sending; **when** it is invalid, the package **shall** fail non-transiently (`INVALID_PAYLOAD`) and **shall not** be sent. |
 | R12 | **When** marshalling the upload body fails, the package **shall** fail non-transiently (`INVALID_PAYLOAD`) in every mode; an empty or partial body **shall never** be sent. |
 | R13 | **Where** `json_guard` is not `off`, the system **shall** audit-log at start the mode and the number of fields with their versions, and per package the number of checked and invalid records. |
+| R14 | The system **shall** prepare the records (decryption, string conversion, validation) before the upload slowdown, the Retry-After pause and the authentication; **when** a package has no sendable record left, the system **shall not** wait, **shall not** authenticate and **shall not** upload. |
+| R15 | The package audit line **shall** state what was sent: `delivered successfully` only if no record was withheld; `delivered successfully: <n> records sent, <m> records withheld (DLQ)` if some were withheld; `nothing sent, all <m> records withheld (DLQ)` if all were withheld. |
 
 ## 4. Acceptance Criteria
 
@@ -44,6 +46,10 @@ Before a package is uploaded to Cority, every record is checked against the targ
 - [x] AC8 (R11, R12): Marshal failure and invalid body return `INVALID_PAYLOAD` (non-transient) and no HTTP request is made (unit tests).
 - [x] AC9 (R13): Start and per-package summary audit lines are written (unit test).
 - [ ] AC10: Version `0.24.0` in `main.go`, `cority_adapter.go`, `Cargo.toml`, `CHANGELOG.md`; `README.md` documents `json_guard`.
+
+## 4a. Change after Dev Test (2026-12-02)
+
+First Dev run with `enforce` withheld every `Employee` record (`unknown_field "Inactive"`, caused by a mapping rule of the Employee source pointing to the `Org` target field `Inactive`). Two weaknesses surfaced and were added as R14/R15: packages without sendable records still waited for the 30 s slowdown and logged in, and they were reported as "delivered successfully".
 
 ## 5. SpecDD Architecture Alignment
 

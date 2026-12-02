@@ -185,44 +185,8 @@ func (a *CorityAdapter) Send(ctx context.Context, config TargetConfig, idempoten
 		return SendResult{}, &DeliveryError{IsTransient: false, ErrorMessage: "json_guard is enabled but no schema is loaded", ErrorCode: "INVALID_CONFIG"}
 	}
 
-	activeClient := a.client
-	configuredTimeout := 300
-	if cfg.Timeout > 0 {
-		clientCopy := *a.client
-		clientCopy.Timeout = time.Duration(cfg.Timeout) * time.Second
-		activeClient = &clientCopy
-		configuredTimeout = int(cfg.Timeout)
-	}
-
-	if !a.slowdownLogged {
-		if cfg.Slowdown > 0 {
-			a.audit(fmt.Sprintf("Upload Slowdown: Active (%d seconds)", cfg.Slowdown))
-		} else {
-			a.audit("Upload Slowdown: Inactive")
-		}
-		a.slowdownLogged = true
-	}
-	if cfg.Slowdown > 0 {
-		if err := waitCtx(ctx, time.Duration(cfg.Slowdown)*time.Second-time.Since(a.lastUpload)); err != nil {
-			return SendResult{}, &DeliveryError{IsTransient: true, ErrorMessage: fmt.Sprintf("upload slowdown interrupted: %v", err), ErrorCode: "CANCELLED"}
-		}
-	}
-	if err := a.waitForPause(ctx); err != nil {
-		return SendResult{}, err
-	}
-
-	defer func() { a.lastUpload = time.Now() }()
-
-	baseURL := strings.TrimSuffix(config.EndpointURL, "/")
-
-	connectionHash := connectionHashFor(baseURL, cfg.LoginUser)
-
-	accessToken, err := a.getAccessToken(ctx, activeClient, cfg, baseURL, connectionHash)
-	if err != nil {
-		return SendResult{}, err
-	}
-
-	// Send Payload Data
+	// Prepare the records before slowdown and authentication, so that a package without
+	// sendable records neither waits nor logs in.
 	var rawRecords []json.RawMessage
 	if err := json.Unmarshal(payload, &rawRecords); err != nil {
 		return SendResult{}, &DeliveryError{IsTransient: false, ErrorMessage: "payload is not valid JSON array", ErrorCode: "INVALID_PAYLOAD"}
@@ -291,6 +255,43 @@ func (a *CorityAdapter) Send(ctx context.Context, config TargetConfig, idempoten
 		}
 	}
 
+	activeClient := a.client
+	configuredTimeout := 300
+	if cfg.Timeout > 0 {
+		clientCopy := *a.client
+		clientCopy.Timeout = time.Duration(cfg.Timeout) * time.Second
+		activeClient = &clientCopy
+		configuredTimeout = int(cfg.Timeout)
+	}
+
+	if !a.slowdownLogged {
+		if cfg.Slowdown > 0 {
+			a.audit(fmt.Sprintf("Upload Slowdown: Active (%d seconds)", cfg.Slowdown))
+		} else {
+			a.audit("Upload Slowdown: Inactive")
+		}
+		a.slowdownLogged = true
+	}
+	if cfg.Slowdown > 0 {
+		if err := waitCtx(ctx, time.Duration(cfg.Slowdown)*time.Second-time.Since(a.lastUpload)); err != nil {
+			return SendResult{}, &DeliveryError{IsTransient: true, ErrorMessage: fmt.Sprintf("upload slowdown interrupted: %v", err), ErrorCode: "CANCELLED"}
+		}
+	}
+	if err := a.waitForPause(ctx); err != nil {
+		return SendResult{}, err
+	}
+
+	defer func() { a.lastUpload = time.Now() }()
+
+	baseURL := strings.TrimSuffix(config.EndpointURL, "/")
+
+	connectionHash := connectionHashFor(baseURL, cfg.LoginUser)
+
+	accessToken, err := a.getAccessToken(ctx, activeClient, cfg, baseURL, connectionHash)
+	if err != nil {
+		return SendResult{}, err
+	}
+
 	chunks := chunkRecords(rawData, uploadBatchSize(cfg.UploadOptions))
 	for i, chunk := range chunks {
 		if ctx.Err() != nil {
@@ -346,6 +347,7 @@ func (a *CorityAdapter) Send(ctx context.Context, config TargetConfig, idempoten
 			return SendResult{}, err
 		}
 	}
+	result.Sent = len(rawData)
 	return result, nil
 }
 

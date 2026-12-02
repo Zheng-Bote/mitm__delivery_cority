@@ -70,6 +70,8 @@ type RejectedRecord struct {
 // SendResult reports the records of a successfully sent package that were not transmitted.
 type SendResult struct {
 	Rejected []RejectedRecord
+	// Sent is the number of records uploaded to the target.
+	Sent int
 }
 
 // DeliverySender is the interface that all target adapters must implement.

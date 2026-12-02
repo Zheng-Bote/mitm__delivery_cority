@@ -510,3 +510,19 @@ func TestHardStopSendsTimeoutAndExits(t *testing.T) {
 		t.Errorf("unexpected hard stop events: %+v", events)
 	}
 }
+
+func TestPackageDeliveredMessage(t *testing.T) {
+	cases := []struct {
+		res  engine.Result
+		want string
+	}{
+		{engine.Result{SentRecords: 150}, "Package p1 delivered successfully"},
+		{engine.Result{RejectedRecords: 150}, "Package p1: nothing sent, all 150 records withheld (DLQ)"},
+		{engine.Result{SentRecords: 147, RejectedRecords: 3}, "Package p1 delivered successfully: 147 records sent, 3 records withheld (DLQ)"},
+	}
+	for _, c := range cases {
+		if got := packageDeliveredMessage("p1", c.res); got != c.want {
+			t.Errorf("got %q, want %q", got, c.want)
+		}
+	}
+}

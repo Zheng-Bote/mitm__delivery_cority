@@ -855,3 +855,41 @@ func assertContains(t *testing.T, audits []string, want string) {
 	}
 	t.Errorf("missing audit line %q in %v", want, audits)
 }
+
+func TestWithheldPackageSkipsSlowdownAndLogin(t *testing.T) {
+	fake := &fakeCority{}
+	srv := httptest.NewServer(fake.handler())
+	defer srv.Close()
+
+	adapter := NewCorityAdapter(nil, nil, newMemTokenStore())
+	adapter.lastUpload = time.Now() // a slowdown would have to wait the full 30 s
+	target := corityTarget(t, srv.URL, map[string]interface{}{"slowdown": 30})
+	target.GuardMode, target.Schema = schemaguard.Enforce, guardSchema(t)
+
+	start := time.Now()
+	res, err := adapter.Send(context.Background(), target, "k", []byte(`[{"Inactive":"0"},{"Inactive":"1"}]`))
+	if err != nil || len(res.Rejected) != 2 || res.Sent != 0 {
+		t.Fatalf("expected 2 rejected, 0 sent, no error; got %+v / %v", res, err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Errorf("a package without sendable records must not wait for the slowdown")
+	}
+	if fake.logins != 0 || len(fake.imports) != 0 {
+		t.Errorf("expected no login and no import, got %d logins, %d imports", fake.logins, len(fake.imports))
+	}
+}
+
+func TestSendReportsSentRecords(t *testing.T) {
+	fake := &fakeCority{}
+	srv := httptest.NewServer(fake.handler())
+	defer srv.Close()
+
+	adapter := NewCorityAdapter(nil, nil, newMemTokenStore())
+	target := corityTarget(t, srv.URL, nil)
+	target.GuardMode, target.Schema = schemaguard.Enforce, guardSchema(t)
+
+	res, err := adapter.Send(context.Background(), target, "k", []byte(guardPayload))
+	if err != nil || res.Sent != 1 || len(res.Rejected) != 3 {
+		t.Fatalf("expected 1 sent and 3 rejected, got %+v / %v", res, err)
+	}
+}
