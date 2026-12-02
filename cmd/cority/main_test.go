@@ -7,8 +7,8 @@
  *
  * @file main_test.go
  * @brief Unit tests for the database connection string builder and IPC exit reporting
- * @version 0.22.2
- * @date 2026-11-17
+ * @version 0.24.0
+ * @date 2026-12-02
  *
  * @author ZHENG Robert (robert@hase-zheng.net)
  * @copyright Copyright (c) 2026 ZHENG Robert
@@ -37,6 +37,7 @@ import (
 	"mitm_cority/internal/delivery"
 	"mitm_cority/internal/engine"
 	"mitm_cority/internal/ipc"
+	"mitm_cority/internal/schemaguard"
 )
 
 type testScheduler struct {
@@ -271,6 +272,40 @@ func TestRunEarlyExitEmitsStartAndFailOverIPC(t *testing.T) {
 	}
 }
 
+func TestRunFailsOnInvalidJSONGuard(t *testing.T) {
+	sched, sock := startTestScheduler(t)
+	t.Setenv("RUN_ID", "78")
+	t.Setenv("SCHEDULER_SOCKET_PATH", sock)
+	t.Setenv("MITM_DB_CONFIG_JSON", "")
+
+	origArgs := os.Args
+	t.Cleanup(func() { os.Args = origArgs })
+	os.Args = []string{"mitm-deliver-cority", `{"topic":"Employee","source_name":"CORITY_EMP","json_guard":"on"}`}
+
+	if code := run(); code != 1 {
+		t.Fatalf("expected exit code 1, got %d", code)
+	}
+	events := sched.waitCount(t, 5)
+	if events[3].Type != "audit" || !strings.Contains(events[3].Message, `ERROR: Invalid job argument: invalid json_guard "on"`) {
+		t.Errorf("expected invalid json_guard ERROR audit, got %+v", events[3])
+	}
+}
+
+func TestJobArgsJSONGuard(t *testing.T) {
+	var args JobArgs
+	if err := json.Unmarshal([]byte(`{"topic":"Employee","json_guard":"enforce"}`), &args); err != nil {
+		t.Fatal(err)
+	}
+	if mode, err := schemaguard.ParseMode(args.JSONGuard); err != nil || mode != schemaguard.Enforce {
+		t.Errorf("expected enforce, got %q / %v", mode, err)
+	}
+	args = JobArgs{}
+	json.Unmarshal([]byte(`{"topic":"Employee"}`), &args)
+	if mode, _ := schemaguard.ParseMode(args.JSONGuard); mode != schemaguard.Off {
+		t.Errorf("missing json_guard must mean off, got %q", mode)
+	}
+}
+
 func TestJobArgsAcceptNumericStrings(t *testing.T) {
 	var args JobArgs
 	raw := `{"topic":"Employee","workers":"1","batch_size":"50","max_retries":"3","blocking_max_runtime_minutes":"120","max_consecutive_errors":"4","max_runtime_minutes":"45","max_retry_wait_seconds":"60"}`
@@ -473,5 +508,21 @@ func TestHardStopSendsTimeoutAndExits(t *testing.T) {
 	events := sched.waitCount(t, 3)
 	if !strings.HasPrefix(events[0].Message, "WARNING: Max runtime of 5 minutes reached") || events[1].Type != "status" || events[1].Status != "timeout" {
 		t.Errorf("unexpected hard stop events: %+v", events)
+	}
+}
+
+func TestPackageDeliveredMessage(t *testing.T) {
+	cases := []struct {
+		res  engine.Result
+		want string
+	}{
+		{engine.Result{SentRecords: 150}, "Package p1 delivered successfully"},
+		{engine.Result{RejectedRecords: 150}, "Package p1: nothing sent, all 150 records withheld (DLQ)"},
+		{engine.Result{SentRecords: 147, RejectedRecords: 3}, "Package p1 delivered successfully: 147 records sent, 3 records withheld (DLQ)"},
+	}
+	for _, c := range cases {
+		if got := packageDeliveredMessage("p1", c.res); got != c.want {
+			t.Errorf("got %q, want %q", got, c.want)
+		}
 	}
 }

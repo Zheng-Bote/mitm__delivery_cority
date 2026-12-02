@@ -7,8 +7,8 @@
  *
  * @file cority_adapter.go
  * @brief Cority two-step authentication, field decryption, chunked import upload
- * @version 0.22.0
- * @date 2026-10-17
+ * @version 0.24.0
+ * @date 2026-12-02
  *
  * @author ZHENG Robert (robert@hase-zheng.net)
  * @copyright Copyright (c) 2026 ZHENG Robert
@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"mitm_cority/internal/crypto"
+	"mitm_cority/internal/schemaguard"
 
 	"github.com/google/uuid"
 )
@@ -179,6 +180,80 @@ func (a *CorityAdapter) Send(ctx context.Context, config TargetConfig, idempoten
 			ErrorCode:    "INVALID_CONFIG",
 		}
 	}
+	guard := config.GuardMode != "" && config.GuardMode != schemaguard.Off
+	if guard && config.Schema == nil {
+		return SendResult{}, &DeliveryError{IsTransient: false, ErrorMessage: "json_guard is enabled but no schema is loaded", ErrorCode: "INVALID_CONFIG"}
+	}
+
+	// Prepare the records before slowdown and authentication, so that a package without
+	// sendable records neither waits nor logs in.
+	var rawRecords []json.RawMessage
+	if err := json.Unmarshal(payload, &rawRecords); err != nil {
+		return SendResult{}, &DeliveryError{IsTransient: false, ErrorMessage: "payload is not valid JSON array", ErrorCode: "INVALID_PAYLOAD"}
+	}
+
+	// Decrypt every record; a record with any undecryptable field is withheld, never sent
+	var result SendResult
+	rawData := make([]interface{}, 0, len(rawRecords))
+	rawIndex := make([]int, 0, len(rawRecords)) // position of each rawData record in the package
+	for i, raw := range rawRecords {
+		var record interface{}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		if err := decoder.Decode(&record); err != nil {
+			return SendResult{}, &DeliveryError{IsTransient: false, ErrorMessage: "payload is not valid JSON array", ErrorCode: "INVALID_PAYLOAD"}
+		}
+		if err := a.decryptRecord(record, config); err != nil {
+			a.audit(fmt.Sprintf("Record #%d of package %s withheld: %v", i, idempotencyKey, err))
+			result.Rejected = append(result.Rejected, RejectedRecord{Index: i, Payload: raw, ErrorCode: "DECRYPT_FAIL", ErrorMessage: err.Error()})
+			continue
+		}
+		rawData = append(rawData, record)
+		rawIndex = append(rawIndex, i)
+	}
+	if len(config.EncryptedFields) == 0 {
+		a.audit("No encrypted fields configured for this target.")
+	}
+	if len(rawData) == 0 && len(result.Rejected) > 0 {
+		a.audit(fmt.Sprintf("All %d records of package %s withheld; nothing to upload", len(result.Rejected), idempotencyKey))
+		return result, nil
+	}
+
+	// Convert all values to strings and nulls to empty strings recursively
+	var convertToStrings func(interface{}) interface{}
+	convertToStrings = func(data interface{}) interface{} {
+		if data == nil {
+			return ""
+		}
+		switch v := data.(type) {
+		case map[string]interface{}:
+			for key, val := range v {
+				v[key] = convertToStrings(val)
+			}
+			return v
+		case []interface{}:
+			for i, val := range v {
+				v[i] = convertToStrings(val)
+			}
+			return v
+		case string:
+			return v
+		default:
+			return fmt.Sprintf("%v", v)
+		}
+	}
+
+	for i, item := range rawData {
+		rawData[i] = convertToStrings(item)
+	}
+
+	if guard {
+		rawData = a.guardRecords(config, idempotencyKey, rawData, rawIndex, rawRecords, &result)
+		if len(rawData) == 0 && len(result.Rejected) > 0 {
+			a.audit(fmt.Sprintf("All %d records of package %s withheld; nothing to upload", len(result.Rejected), idempotencyKey))
+			return result, nil
+		}
+	}
 
 	activeClient := a.client
 	configuredTimeout := 300
@@ -217,65 +292,6 @@ func (a *CorityAdapter) Send(ctx context.Context, config TargetConfig, idempoten
 		return SendResult{}, err
 	}
 
-	// Send Payload Data
-	var rawRecords []json.RawMessage
-	if err := json.Unmarshal(payload, &rawRecords); err != nil {
-		return SendResult{}, &DeliveryError{IsTransient: false, ErrorMessage: "payload is not valid JSON array", ErrorCode: "INVALID_PAYLOAD"}
-	}
-
-	// Decrypt every record; a record with any undecryptable field is withheld, never sent
-	var result SendResult
-	rawData := make([]interface{}, 0, len(rawRecords))
-	for i, raw := range rawRecords {
-		var record interface{}
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		if err := decoder.Decode(&record); err != nil {
-			return SendResult{}, &DeliveryError{IsTransient: false, ErrorMessage: "payload is not valid JSON array", ErrorCode: "INVALID_PAYLOAD"}
-		}
-		if err := a.decryptRecord(record, config); err != nil {
-			a.audit(fmt.Sprintf("Record #%d of package %s withheld: %v", i, idempotencyKey, err))
-			result.Rejected = append(result.Rejected, RejectedRecord{Index: i, Payload: raw, ErrorCode: "DECRYPT_FAIL", ErrorMessage: err.Error()})
-			continue
-		}
-		rawData = append(rawData, record)
-	}
-	if len(config.EncryptedFields) == 0 {
-		a.audit("No encrypted fields configured for this target.")
-	}
-	if len(rawData) == 0 && len(result.Rejected) > 0 {
-		a.audit(fmt.Sprintf("All %d records of package %s withheld; nothing to upload", len(result.Rejected), idempotencyKey))
-		return result, nil
-	}
-
-	// Convert all values to strings and nulls to empty strings recursively
-	var convertToStrings func(interface{}) interface{}
-	convertToStrings = func(data interface{}) interface{} {
-		if data == nil {
-			return ""
-		}
-		switch v := data.(type) {
-		case map[string]interface{}:
-			for key, val := range v {
-				v[key] = convertToStrings(val)
-			}
-			return v
-		case []interface{}:
-			for i, val := range v {
-				v[i] = convertToStrings(val)
-			}
-			return v
-		case string:
-			return v
-		default:
-			return fmt.Sprintf("%v", v)
-		}
-	}
-
-	for i, item := range rawData {
-		rawData[i] = convertToStrings(item)
-	}
-
 	chunks := chunkRecords(rawData, uploadBatchSize(cfg.UploadOptions))
 	for i, chunk := range chunks {
 		if ctx.Err() != nil {
@@ -296,7 +312,7 @@ func (a *CorityAdapter) Send(ctx context.Context, config TargetConfig, idempoten
 			a.audit(fmt.Sprintf("Uploading chunk %d/%d (%d records, Idempotency-Key: %s)", i+1, len(chunks), len(chunk), chunkKey))
 		}
 
-		status, header, body, err := a.upload(ctx, activeClient, cfg, baseURL, accessToken, chunkKey, chunk, configuredTimeout)
+		status, header, body, err := a.upload(ctx, activeClient, cfg, baseURL, accessToken, chunkKey, chunk, configuredTimeout, guard)
 		a.lastUpload = time.Now()
 		if err != nil {
 			return SendResult{}, err
@@ -312,7 +328,7 @@ func (a *CorityAdapter) Send(ctx context.Context, config TargetConfig, idempoten
 			if err != nil {
 				return SendResult{}, err
 			}
-			status, header, body, err = a.upload(ctx, activeClient, cfg, baseURL, accessToken, chunkKey, chunk, configuredTimeout)
+			status, header, body, err = a.upload(ctx, activeClient, cfg, baseURL, accessToken, chunkKey, chunk, configuredTimeout, guard)
 			if err != nil {
 				return SendResult{}, err
 			}
@@ -331,7 +347,34 @@ func (a *CorityAdapter) Send(ctx context.Context, config TargetConfig, idempoten
 			return SendResult{}, err
 		}
 	}
+	result.Sent = len(rawData)
 	return result, nil
+}
+
+// guardRecords validates the records that are about to be sent (read-only). Violations are
+// audit-logged without values; in enforce mode invalid records are withheld as SCHEMA_INVALID with
+// their original (still encrypted) payload. It returns the records to upload.
+func (a *CorityAdapter) guardRecords(config TargetConfig, idempotencyKey string, records []interface{}, index []int, raw []json.RawMessage, result *SendResult) []interface{} {
+	keep := make([]interface{}, 0, len(records))
+	invalid := 0
+	for j, record := range records {
+		vs := config.Schema.Validate(record)
+		if len(vs) == 0 {
+			keep = append(keep, record)
+			continue
+		}
+		invalid++
+		msg := "schema violation: " + schemaguard.Format(vs)
+		if config.GuardMode == schemaguard.Enforce {
+			a.audit(fmt.Sprintf("Record #%d of package %s withheld: %s", index[j], idempotencyKey, msg))
+			result.Rejected = append(result.Rejected, RejectedRecord{Index: index[j], Payload: raw[index[j]], ErrorCode: "SCHEMA_INVALID", ErrorMessage: msg})
+			continue
+		}
+		a.audit(fmt.Sprintf("Record #%d of package %s: %s", index[j], idempotencyKey, msg))
+		keep = append(keep, record)
+	}
+	a.audit(fmt.Sprintf("JSON Guard (%s): package %s, %d records checked, %d invalid", config.GuardMode, idempotencyKey, len(records), invalid))
+	return keep
 }
 
 // waitCtx sleeps for d (no-op if d <= 0) and returns early with the context error on cancellation.
@@ -579,13 +622,21 @@ func (a *CorityAdapter) decryptRecord(record interface{}, config TargetConfig) e
 }
 
 // upload posts one chunk of records to the Cority import endpoint and returns status code, header and body.
-func (a *CorityAdapter) upload(ctx context.Context, client *http.Client, cfg CorityAuthConfig, baseURL, accessToken, idempotencyKey string, records []interface{}, configuredTimeout int) (int, http.Header, []byte, error) {
+// With checkJSON the encoded body is verified with json.Valid before it is sent.
+func (a *CorityAdapter) upload(ctx context.Context, client *http.Client, cfg CorityAuthConfig, baseURL, accessToken, idempotencyKey string, records []interface{}, configuredTimeout int, checkJSON bool) (int, http.Header, []byte, error) {
 	finalBody := map[string]interface{}{
 		"options": cfg.UploadOptions,
 		"records": records,
 	}
 
-	finalBytes, _ := json.Marshal(finalBody)
+	// Never send an empty or partial body; the error text is omitted as it may quote a value.
+	finalBytes, err := json.Marshal(finalBody)
+	if err != nil {
+		return 0, nil, nil, &DeliveryError{IsTransient: false, ErrorMessage: fmt.Sprintf("failed to encode upload body (%T)", err), ErrorCode: "INVALID_PAYLOAD"}
+	}
+	if checkJSON && !json.Valid(finalBytes) {
+		return 0, nil, nil, &DeliveryError{IsTransient: false, ErrorMessage: "upload body is not valid JSON", ErrorCode: "INVALID_PAYLOAD"}
+	}
 
 	importReqURL := baseURL + cfg.ImportPath
 	req3, _ := http.NewRequestWithContext(ctx, http.MethodPost, importReqURL, bytes.NewReader(finalBytes))

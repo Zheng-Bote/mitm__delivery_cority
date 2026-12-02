@@ -1,5 +1,24 @@
 # Changelog - MitM Cority Delivery Layer
 
+## [v0.24.0] - 2026-12-02
+
+Schema guard: validate records against `mapping_target_field` before upload ([#12](https://github.com/Zheng-Bote/mitm__delivery_cority/issues/12)).
+
+### Added
+
+- **`json_guard`** job argument (`off` default, `warn`, `enforce`): every record is checked right before upload against the topic's target fields in `mapping_target_field` (highest `version` per `field_name`). Violations: `not_object`, `missing` / `empty` required field, `unknown_field` (keys must match 1:1). `warn` audit-logs violations and sends all records; `enforce` withholds invalid records as `SCHEMA_INVALID` (DLQ with the original encrypted record) and sends the rest. Audit lines contain package, record index, field and rule only, never values. The check is read-only, so the upload body of valid records is byte-identical in all modes.
+- **`internal/schemaguard`**: self-contained validation package (no delivery, DB or crypto dependency).
+- With `warn`/`enforce` the job fails at start if the topic has no `mapping_target_field` rows; an invalid `json_guard` value fails the job at start.
+
+### Changed
+
+- **Records are prepared before slowdown and login**: decryption, string conversion and validation now run before the upload slowdown, the Retry-After pause and the Cority authentication. A package without sendable records (all withheld) no longer waits for the slowdown and no longer logs in.
+- **Package audit line**: a package is only reported as `delivered successfully` if no record was withheld; otherwise `delivered successfully: <n> records sent, <m> records withheld (DLQ)` or `nothing sent, all <m> records withheld (DLQ)`.
+
+### Fixed
+
+- **Upload body encoding**: a `json.Marshal` error in `upload()` was ignored and could have sent an empty body; it now fails the package non-transiently (`INVALID_PAYLOAD`) without sending. With `json_guard` enabled the body is additionally checked with `json.Valid`.
+
 ## [v0.23.0] - 2026-11-18
 
 Circuit breaker, Retry-After deadline, HTTP transport and hard runtime limit ([#10](https://github.com/Zheng-Bote/mitm__delivery_cority/issues/10)).

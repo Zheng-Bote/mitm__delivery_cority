@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"mitm_cority/internal/schemaguard"
 )
 
 // DeliveryError represents an error during delivery and indicates if it's transient or fatal.
@@ -51,6 +53,10 @@ type TargetConfig struct {
 	WrappedKey      []byte          `json:"-"`
 	KEK             []byte          `json:"-"`
 	EncryptedFields []string        `json:"-"`
+	// GuardMode controls record validation against Schema (json_guard job argument).
+	GuardMode schemaguard.Mode `json:"-"`
+	// Schema is the topic's target field definition; required unless GuardMode is Off.
+	Schema *schemaguard.Schema `json:"-"`
 }
 
 // RejectedRecord is a single record that was withheld from the target (e.g. undecryptable).
@@ -64,6 +70,8 @@ type RejectedRecord struct {
 // SendResult reports the records of a successfully sent package that were not transmitted.
 type SendResult struct {
 	Rejected []RejectedRecord
+	// Sent is the number of records uploaded to the target.
+	Sent int
 }
 
 // DeliverySender is the interface that all target adapters must implement.
